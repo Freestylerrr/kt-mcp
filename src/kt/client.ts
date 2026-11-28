@@ -13,6 +13,8 @@
 import { createHash } from 'node:crypto';
 
 const BASE = 'https://www.kaloricketabulky.cz';
+/** Upper bound for one upstream request, so a hung site can't hang a tool call forever. */
+const DEFAULT_TIMEOUT_MS = 15_000;
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36';
 
 /** unitGuid for plain grams — accepted by every solid food. */
@@ -141,16 +143,46 @@ export function assertCzechDate(date: string): string {
   return date;
 }
 
+/**
+ * The unit options the site's add-entry form offers for a food. The base unit
+ * (multiplier 1) arrives with a null multiplier, which parses to 0.
+ */
+export function parseUnits(form: Record<string, unknown>): UnitOption[] {
+  const rawUnits = Array.isArray(form['unitOptions']) ? form['unitOptions'] : [];
+  return rawUnits
+    .filter((u): u is Record<string, unknown> => !!u && typeof u === 'object')
+    .map(u => ({
+      id: String(u['id']),
+      title: String(u['title']),
+      grams: parseCzechNumber(u['multiplier']) ?? 0,
+    }));
+}
+
 export interface KtCredentials {
   email: string;
   password: string;
 }
 
+export interface KtClientOptions {
+  /** Override the site origin. Only the tests do this. */
+  baseUrl?: string;
+  /** Per-request timeout in milliseconds. */
+  timeoutMs?: number;
+}
+
 export class KtClient {
   private cookie: string | null = null;
   private loginInFlight: Promise<void> | null = null;
+  private readonly baseUrl: string;
+  private readonly timeoutMs: number;
 
-  constructor(private readonly credentials: KtCredentials) {}
+  constructor(
+    private readonly credentials: KtCredentials,
+    options: KtClientOptions = {},
+  ) {
+    this.baseUrl = options.baseUrl ?? BASE;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
 
   private async request(
     path: string,
@@ -163,12 +195,34 @@ export class KtClient {
     if (this.cookie) headers['Cookie'] = this.cookie;
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const response = await fetch(BASE + path, {
-      method: init.method ?? 'GET',
-      headers,
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      redirect: 'manual',
-    });
+    const method = init.method ?? 'GET';
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(this.baseUrl + path, {
+        method,
+        headers,
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+        redirect: 'manual',
+        // Covers the response body as well as the headers.
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      text = await response.text();
+    } catch (error) {
+      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        const where = path.split('?')[0];
+        const seconds = this.timeoutMs / 1000;
+        // A write that times out may still have landed. Say so, because the
+        // model's natural reaction to a failure is to retry, and a retry would
+        // log the food twice.
+        throw new KtError(
+          method === 'GET'
+            ? `${where}: kaloricketabulky.cz did not answer within ${seconds} s.`
+            : `${where}: kaloricketabulky.cz did not answer within ${seconds} s. The write may or may not have been applied - check the diary with get_day_summary before retrying.`,
+        );
+      }
+      throw error;
+    }
 
     // Capture a rotated session cookie whenever the site issues one.
     const setCookie = response.headers.getSetCookie?.() ?? [];
@@ -179,7 +233,7 @@ export class KtClient {
     const location = response.headers.get('location') ?? '';
     const redirectedToLogin = response.status >= 300 && response.status < 400 && location.includes('/login');
 
-    return { status: response.status, redirectedToLogin, text: await response.text() };
+    return { status: response.status, redirectedToLogin, text };
   }
 
   private parseEnvelope(text: string, context: string): unknown {
@@ -271,14 +325,7 @@ export class KtClient {
     const form = this.parseEnvelope(text, 'food detail') as Record<string, unknown>;
     if (typeof form['guid'] !== 'string') throw new KtError(`food detail: unknown food id ${foodId}`);
 
-    const rawUnits = Array.isArray(form['unitOptions']) ? form['unitOptions'] : [];
-    const units: UnitOption[] = rawUnits
-      .filter((u): u is Record<string, unknown> => !!u && typeof u === 'object')
-      .map(u => ({
-        id: String(u['id']),
-        title: String(u['title']),
-        grams: parseCzechNumber(u['multiplier']) ?? 0,
-      }));
+    const units = parseUnits(form);
     // The site echoes back whatever guid is requested, even for foods that do
     // not exist, so the guid check above no longer catches bad ids. A real
     // food always offers at least its base unit; an empty list means the id
@@ -292,6 +339,16 @@ export class KtClient {
       defaultUnitId: typeof form['unitGuid'] === 'string' ? form['unitGuid'] : GRAM_UNIT,
       defaultAmount: parseCzechNumber(form['multiplier']) ?? 100,
     };
+  }
+
+  /**
+   * The unit to use when the caller names none: the food's base unit, which is
+   * grams for solids and millilitres for liquids. A liquid's unit list has no
+   * gram unit at all, so defaulting to GRAM_UNIT blindly breaks "200 ml milk".
+   */
+  async resolveUnit(foodId: string, unitId?: string): Promise<string> {
+    if (unitId !== undefined) return unitId;
+    return baseUnitOf((await this.getFoodDetail(foodId)).units);
   }
 
   /** Nutrition for a given quantity, scaled server-side by the site itself. */
@@ -332,7 +389,7 @@ export class KtClient {
     unitId?: string;
     meal: MealId;
     date?: string;
-  }): Promise<void> {
+  }): Promise<{ unitId: string }> {
     // Fetch the form with a session established, exactly as the site's own
     // frontend does: it carries user-specific fields (favourite, preferred
     // unit) that we must post back unchanged.
@@ -341,16 +398,22 @@ export class KtClient {
     )) as Record<string, unknown>;
     if (typeof form['guid'] !== 'string') throw new KtError(`log food: unknown food id ${args.foodId}`);
 
+    // With no unit named, `amount` means the food's base unit (grams for
+    // solids, millilitres for liquids). The form's own `unitGuid` is the
+    // site's default *portion*, which would silently turn "60" into 60 slices.
+    const unitId = args.unitId ?? baseUnitOf(parseUnits(form));
+
     // The site's own frontend posts the fetched form back whole, option
     // arrays included — deviate from that and the server may reject the write
     // ("Potravinu se nepodařilo zapsat do deníku").
     const payload: Record<string, unknown> = { ...form };
     payload['multiplier'] = args.amount;
-    payload['unitGuid'] = args.unitId ?? form['unitGuid'] ?? GRAM_UNIT;
+    payload['unitGuid'] = unitId;
     payload['diaryTimeGuid'] = args.meal;
     payload['date'] = args.date === undefined ? todayCzech() : assertCzechDate(args.date);
 
     await this.authed('/user/foodstuff/add?format=json&=', { method: 'POST', body: payload });
+    return { unitId };
   }
 
   /** Raw daily summary. Shape is not fully documented, so it is passed through. */
