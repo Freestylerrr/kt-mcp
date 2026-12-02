@@ -267,14 +267,70 @@ export function registerTools(server: McpServer, kt: KtClient): void {
   );
 
   server.registerTool(
+    'get_diary',
+    {
+      title: 'Get the diary for a day',
+      description:
+        'List everything logged on one day, grouped by meal, with calories and macros (protein, carbs, fat, fibre, sugar, salt) per entry and summed for the day. ' +
+        'Use this when the user asks what they ate, how many macros they have had or have left, or wants to correct or remove an entry. ' +
+        'Values per entry are for the portion eaten, not per 100 g. Foods the site has no data for count as 0 in totals — see entries_missing. ' +
+        'progress holds the user\'s daily goals for kcal, protein, carbs, fat and fibre with actual and remaining amounts (negative remaining = goal exceeded) — use it to answer how much is left.',
+      inputSchema: {
+        date: z.string().optional().describe(dateDescription),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    guard('get_diary', async ({ date }) => {
+      const d = await kt.getDiary(date);
+      return json({
+        date: d.date,
+        progress: d.progress,
+        totals: d.totals,
+        entries_missing: d.entriesMissing,
+        meals: d.meals,
+        activities: d.activities,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'delete_diary_entry',
+    {
+      title: 'Delete a diary entry',
+      description:
+        'Remove one food entry from the diary — for undoing a wrong log_food. Get the entry id (and the date it is on) from get_diary, and confirm with the user which entry they mean. ' +
+        'Only plain food entries can be deleted (deletable: true); entries logged from a saved recipe cannot. ' +
+        'To correct an entry, delete it and log it again.',
+      inputSchema: {
+        entry_id: z.string().min(1).describe('Entry id from get_diary.'),
+        date: z.string().optional().describe(dateDescription + ' Must be the day the entry is on.'),
+      },
+      annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    guard('delete_diary_entry', async ({ entry_id, date }) => {
+      const diary = await kt.getDiary(date, { withProgress: false });
+      const entry = diary.meals.flatMap(m => m.entries).find(e => e.id === entry_id);
+      if (!entry) {
+        return json({ deleted: false, reason: `No entry with that id in the diary for ${diary.date}. Check the id and date with get_diary.` });
+      }
+      if (!entry.deletable) {
+        return json({ deleted: false, title: entry.title, reason: `Entries of type "${entry.type}" cannot be deleted from here.` });
+      }
+      await kt.deleteDiaryEntry(entry.id);
+      return json({ deleted: true, title: entry.title, portion: entry.portion, date: diary.date });
+    }),
+  );
+
+  server.registerTool(
     'get_day_summary',
     {
       title: 'Get a day summary',
       description:
-        'Read back totals from the diary for one day — use this when the user asks what they have eaten, how many calories they have left, or how a day went.',
+        'Dashboard totals for one day: energy, drink, activity and weight. It has no macros and no individual entries — use get_diary for what was eaten and its macros.',
       inputSchema: {
         date: z.string().optional().describe(dateDescription),
       },
+      annotations: { readOnlyHint: true, openWorldHint: true },
     },
     guard('get_day_summary', async ({ date }) => {
       return json({ date: date ?? todayCzech(), summary: await kt.getDaySummary(date) });

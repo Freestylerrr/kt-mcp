@@ -112,6 +112,176 @@ export function parseCzechNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+// ---------------------------------------------------------------------------
+// Diary
+
+/** Entry ids in the diary are 32 hex characters; one ends up in a URL path. */
+const DIARY_ENTRY_ID = /^[0-9a-f]{32}$/i;
+
+export interface DiaryEntry {
+  id: string;
+  /** "foodstuff" for a plain food; anything else (recipe, ...) is not deletable here. */
+  type: string;
+  title: string;
+  /** Quantity as the site prints it, e.g. "60 x 1 g" or "250 x 1 ml". */
+  portion: string;
+  /** Values are for the whole entry, not per 100 g. null = the site has no data. */
+  kcal: number | null;
+  protein: number | null;
+  carbs: number | null;
+  fat: number | null;
+  fibre: number | null;
+  sugar: number | null;
+  salt: number | null;
+  deletable: boolean;
+}
+
+export interface DiaryMeal {
+  meal_id: string;
+  meal: string;
+  kcal: number;
+  entries: DiaryEntry[];
+}
+
+export interface DiaryActivity {
+  title: string;
+  kcal: number | null;
+}
+
+export interface DiaryTotals {
+  kcal: number;
+  protein: number;
+  carbs: number;
+  fat: number;
+  fibre: number;
+  sugar: number;
+  salt: number;
+}
+
+export interface Diary {
+  date: string;
+  meals: DiaryMeal[];
+  activities: DiaryActivity[];
+  totals: DiaryTotals;
+  /** How many entries had no value for a nutrient (they count as 0 in totals). */
+  entriesMissing: Partial<Record<keyof DiaryTotals, number>>;
+  /** Progress against the user's daily goals, as the site's own dashboard shows it. null if unavailable. */
+  progress: Progress | null;
+}
+
+export interface NutrientProgress {
+  unit: string;
+  actual: number | null;
+  goal: number | null;
+  /** goal - actual; negative means the goal is exceeded. */
+  remaining: number | null;
+  percent: number | null;
+}
+
+export type Progress = Record<string, NutrientProgress>;
+
+const round1 = (n: number): number => Math.round(n * 10) / 10;
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function asArray(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+/** Turns the site's diary payload into a compact, summed structure. */
+export function parseDiary(date: string, data: unknown): Diary {
+  const root = asRecord(data);
+  const totals: DiaryTotals = { kcal: 0, protein: 0, carbs: 0, fat: 0, fibre: 0, sugar: 0, salt: 0 };
+  const missing: Partial<Record<keyof DiaryTotals, number>> = {};
+  const keys = Object.keys(totals) as (keyof DiaryTotals)[];
+
+  const meals: DiaryMeal[] = [];
+  for (const rawTime of asArray(root['times'])) {
+    const time = asRecord(rawTime);
+    const entries: DiaryEntry[] = [];
+    for (const rawFood of asArray(time['foodstuff'])) {
+      const f = asRecord(rawFood);
+      const type = typeof f['type'] === 'string' ? f['type'] : 'unknown';
+      const entry: DiaryEntry = {
+        id: String(f['id'] ?? ''),
+        type,
+        title: String(f['title'] ?? ''),
+        portion: String(f['unit'] ?? ''),
+        kcal: parseCzechNumber(f['energy']),
+        protein: parseCzechNumber(f['protein']),
+        carbs: parseCzechNumber(f['carbohydrate']),
+        fat: parseCzechNumber(f['fat']),
+        fibre: parseCzechNumber(f['fiber']),
+        sugar: parseCzechNumber(f['sugar']),
+        salt: parseCzechNumber(f['salt']),
+        deletable: type === 'foodstuff' && DIARY_ENTRY_ID.test(String(f['id'] ?? '')),
+      };
+      for (const k of keys) {
+        const v = entry[k];
+        if (v === null) missing[k] = (missing[k] ?? 0) + 1;
+        else totals[k] += v;
+      }
+      entries.push(entry);
+    }
+    if (entries.length === 0) continue;
+    const mealId = String(time['id'] ?? '');
+    meals.push({
+      meal_id: mealId,
+      meal: typeof time['title'] === 'string' ? time['title'] : (MEALS as Record<string, string>)[mealId] ?? mealId,
+      kcal: round1(entries.reduce((sum, e) => sum + (e.kcal ?? 0), 0)),
+      entries,
+    });
+  }
+
+  const activities = asArray(root['activities']).map(raw => {
+    const a = asRecord(raw);
+    return { title: String(a['title'] ?? ''), kcal: parseCzechNumber(a['energy']) };
+  });
+
+  for (const k of keys) totals[k] = round1(totals[k]);
+  return { date, meals, activities, totals, entriesMissing: missing, progress: null };
+}
+
+const PROGRESS_KEYS: Record<string, string> = { total: 'kcal', protein: 'protein', carbohydrate: 'carbs', fat: 'fat', fiber: 'fibre' };
+
+/**
+ * Reads the site's "progress against goals" payload: calories under `items`
+ * (code "total") and macros under `itemsDynamic`. The site's own `actualValue`
+ * is used where present because it is more precise than the rounded `actual`.
+ */
+export function parseProgress(data: unknown): Progress | null {
+  const root = asRecord(data);
+  const rows = [...asArray(root['items']), ...asArray(root['itemsDynamic']).flatMap(asArray)].map(asRecord);
+  const progress: Progress = {};
+  for (const row of rows) {
+    const code = typeof row['code'] === 'string' ? row['code'] : '';
+    const key = PROGRESS_KEYS[code];
+    if (!key) continue;
+    const goal = parseCzechNumber(row['goal']);
+    let actual: number | null;
+    if (code === 'total') actual = parseCzechNumber(root['foodstuffEnergyTotal']) ?? parseCzechNumber(row['actual']);
+    else actual = typeof row['actualValue'] === 'number' ? row['actualValue'] : parseCzechNumber(row['actual']);
+    progress[key] = {
+      unit: typeof row['unit'] === 'string' ? row['unit'] : '',
+      actual: actual === null ? null : round1(actual),
+      goal,
+      remaining: goal !== null && actual !== null ? round1(goal - actual) : null,
+      percent: parseCzechNumber(row['percent']),
+    };
+  }
+  return Object.keys(progress).length > 0 ? progress : null;
+}
+
+/** Keys of the dashboard summary that are weekly chart series or empty placeholders. */
+const SUMMARY_NOISE = new Set(['weekEnergy', 'weekDrink', 'weekActivity', 'weekDate', 'todayDiaryTimes']);
+
+export function trimSummary(raw: unknown): unknown {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw;
+  return Object.fromEntries(Object.entries(raw).filter(([k]) => !SUMMARY_NOISE.has(k)));
+}
+
 /** The site formats dates as dd.MM.yyyy everywhere. */
 export function formatCzechDate(date: Date): string {
   const dd = String(date.getDate()).padStart(2, '0');
@@ -416,9 +586,45 @@ export class KtClient {
     return { unitId };
   }
 
-  /** Raw daily summary. Shape is not fully documented, so it is passed through. */
+  /**
+   * Dashboard summary for a day: energy, drink, activity and weight. It has no
+   * macros and no individual entries (use getDiary for those), and it carries
+   * weekly chart series that only waste tokens, so those are dropped.
+   */
   async getDaySummary(date?: string): Promise<unknown> {
-    return this.authed(`/statistic/summary/${date === undefined ? todayCzech() : assertCzechDate(date)}/get?format=json`);
+    const raw = await this.authed(
+      `/statistic/summary/${date === undefined ? todayCzech() : assertCzechDate(date)}/get?format=json`,
+    );
+    return trimSummary(raw);
+  }
+
+  /**
+   * The full diary for one day: every entry grouped by meal, with the macros
+   * the site stores per entry. The site's own day totals for macros are always
+   * 0, so totals are summed here from the entries; progress against the daily
+   * goals comes from the site's separate summary call.
+   */
+  async getDiary(date?: string, options: { withProgress?: boolean } = {}): Promise<Diary> {
+    const day = date === undefined ? todayCzech() : assertCzechDate(date);
+    const diary = parseDiary(day, await this.authed(`/user/diary/${day}/get?format=json`));
+    if (options.withProgress === false) return diary;
+    try {
+      diary.progress = parseProgress(await this.authed(`/user/diary/summary/${day}/get?format=json`));
+    } catch {
+      // The entries are the important part; goals are a bonus.
+    }
+    return diary;
+  }
+
+  /**
+   * Removes one food entry from the diary. Only plain food entries are
+   * supported — recipes and activities use other endpoints on the site.
+   */
+  async deleteDiaryEntry(entryId: string): Promise<void> {
+    if (!DIARY_ENTRY_ID.test(entryId)) {
+      throw new Error('Invalid diary entry id — use an id from get_diary.');
+    }
+    await this.authed(`/user/diary/foodstuff/delete/${encodeURIComponent(entryId)}?format=json`);
   }
 
   // ---------------------------------------------------------------------
